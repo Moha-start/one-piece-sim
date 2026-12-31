@@ -3,13 +3,19 @@ console.log("🚀🚀🚀 HELLO FROM GAME.JS! I AM ACTUALLY RUNNING! 🚀🚀�
 // --- SMART CACHE & GHOST SESSION BUSTER ---
 // =========================================================
 
+let serverWsUrl = null;
+
 try {
     const xhr = new XMLHttpRequest();
     xhr.open('GET', '/api/version', false); 
     xhr.send();
     
     if (xhr.status === 200) {
-        const serverVersion = JSON.parse(xhr.responseText).version;
+        const versionPayload = JSON.parse(xhr.responseText);
+        const serverVersion = versionPayload.version;
+        if (versionPayload.wsUrl) {
+            serverWsUrl = versionPayload.wsUrl;
+        }
         const savedVersion = sessionStorage.getItem('serverVersion');
         
         if (savedVersion && savedVersion !== serverVersion) {
@@ -157,8 +163,40 @@ window.WebSocket = function(url, protocols) {
 let selectedDeck = null;
 let localPlayerName = sessionStorage.getItem('simName'); 
 let isMyTurn = false; 
+let currentMainState = null;
+let currentOppState = null;
 
-const socket = new WebSocket(`wss://ws.mohamed-server.online`);
+function getWebSocketUrl() {
+    if (typeof window !== 'undefined' && window.WS_URL) {
+        return window.WS_URL;
+    }
+    try {
+        if (typeof window !== 'undefined' && window.location && window.location.search) {
+            const params = new URLSearchParams(window.location.search);
+            const wsParam = params.get('ws');
+            if (wsParam) return wsParam;
+        }
+    } catch (e) {}
+
+    const savedWs = sessionStorage.getItem('wsUrl');
+    if (savedWs) return savedWs;
+    if (serverWsUrl) return serverWsUrl;
+
+    const host = (typeof window !== 'undefined' && window.location && window.location.hostname)
+        ? window.location.hostname
+        : '';
+    const proto = (typeof window !== 'undefined' && window.location && window.location.protocol)
+        ? window.location.protocol
+        : '';
+
+    if (!host || host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || proto === 'file:') {
+        const localHost = (!host || host === '0.0.0.0') ? 'localhost' : host;
+        return `ws://${localHost}:8765`;
+    }
+    return 'wss://ws.mohamed-server.online';
+}
+
+const socket = new WebSocket(getWebSocketUrl());
 
 function loadDecks() {
     const grid = document.getElementById('deck-grid');
@@ -247,9 +285,13 @@ socket.onerror = function(error) {
 
 let actionErrorTimer = null;
 
-function showStatusAlert(message) {
+function showStatusAlert(message, isInfo = false) {
     const text = message || "Action could not be completed.";
-    console.warn("[ACTION_ERROR]", text);
+    if (isInfo) {
+        console.log("[GAME_STATUS]", text);
+    } else {
+        console.warn("[ACTION_ERROR]", text);
+    }
 
     let banner = document.getElementById('action-error-banner');
     if (!banner && document.body) {
@@ -261,6 +303,8 @@ function showStatusAlert(message) {
     }
 
     if (banner) {
+        banner.style.background = isInfo ? '#0f3460' : '#b32d2e';
+        banner.style.borderColor = isInfo ? '#4cd137' : '#ff6b6b';
         banner.innerText = text;
         banner.style.display = 'block';
         banner.style.opacity = '1';
@@ -280,7 +324,7 @@ socket.onmessage = function(event) {
             const errMsg = (msg.data && msg.data.message)
                 ? msg.data.message
                 : (typeof msg.data === 'string' ? msg.data : "Action failed.");
-            showStatusAlert(errMsg);
+            showStatusAlert(errMsg, false);
             break;
         }
 
@@ -288,14 +332,45 @@ socket.onmessage = function(event) {
             const errMsg = (typeof msg.data === 'string')
                 ? msg.data
                 : (msg.data && msg.data.message ? msg.data.message : "An error occurred.");
-            showStatusAlert(errMsg);
+            showStatusAlert(errMsg, false);
             break;
         }
 
-        case "WAITING":
+        case "WAITING": {
             const statusMsg = document.getElementById('status-message');
-            if (statusMsg) statusMsg.innerText = "Waiting for Player 2 to join...";
+            const waitText = (msg.data && msg.data.message) ? msg.data.message : "Waiting for Player 2 to join...";
+            if (statusMsg) {
+                statusMsg.style.display = 'block';
+                statusMsg.innerText = waitText;
+            }
             break;
+        }
+
+        case "ATTACK_RESOLVED": {
+            const d = msg.data || {};
+            if (d.winner) {
+                showStatusAlert(`Game Over! ${d.winner} wins the match!`, true);
+            } else if (d.target_destroyed) {
+                showStatusAlert(`${d.attacker_name || 'Attacker'} KO'd ${d.target_name || 'target'}!`, true);
+            } else if (d.damage_dealt > 0) {
+                showStatusAlert(`${d.attacker_name || 'Attacker'} dealt ${d.damage_dealt} damage to ${d.target_name || 'Leader'}!`, true);
+            } else {
+                showStatusAlert(`${d.attacker_name || 'Attacker'} attacked ${d.target_name || 'target'} (blocked / insufficient power).`, true);
+            }
+            break;
+        }
+
+        case "DON_ATTACHED": {
+            const d = msg.data || {};
+            console.log(`[FRONTEND] Attached ${d.amount || 1} DON!! to ${d.card_id}`);
+            break;
+        }
+
+        case "STAGE_EFFECT_USED": {
+            const d = msg.data || {};
+            showStatusAlert(`Activated stage effect: ${d.stage_name || 'Stage'}`, true);
+            break;
+        }
 
         case "CHOOSE_DECK":
             const msgEl = document.getElementById('status-message');
@@ -469,13 +544,14 @@ function handleImageError(imgElement, originalSrc) {
     imgElement.style.backgroundColor = '#4a0000';
 }
 
-function handleCardAction(actionName, cardId) {
+function handleCardAction(actionName, cardId, extra = {}) {
     document.getElementById('card-modal').style.display = 'none';
     socket.send(JSON.stringify({
         type: "CARD_ACTION",
         action: actionName,
         card_id: cardId,
-        player_name: localPlayerName 
+        player_name: localPlayerName,
+        ...extra
     }));
 }
 
@@ -505,17 +581,38 @@ function openModal(imgSrc, isActionable, location = null, type = null, cardId = 
             }
             actionBtns.innerHTML += `<button onclick="handleCardAction('TRASH_CARD', '${cardId}')">Trash</button>`;
         }
-        else if (location === 'character') {
+        else if (location === 'character' || location === 'leader') {
             actionBtns.innerHTML += `<button onclick="handleCardAction('TOGGLE_REST', '${cardId}')">Rest / Set Active</button>`;
-            actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACK', '${cardId}')">Attack</button>`;
-            actionBtns.innerHTML += `<button onclick="handleCardAction('TRASH_CARD', '${cardId}')">Trash</button>`;
-        } 
-        else if (location === 'leader') {
-            actionBtns.innerHTML += `<button onclick="handleCardAction('TOGGLE_REST', '${cardId}')">Rest / Set Active</button>`;
-            actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACK', '${cardId}')">Attack</button>`;
-        } 
+            actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACH_DON', '${cardId}', { amount: 1 })">Attach DON!! (+1000)</button>`;
+
+            const oppLeaderId = currentOppState && currentOppState.leader ? currentOppState.leader.id : null;
+            if (oppLeaderId) {
+                actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACK', '${cardId}', { target_id: '${oppLeaderId}' })">Attack Opponent Leader</button>`;
+            } else {
+                actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACK', '${cardId}')">Attack</button>`;
+            }
+
+            const restedOppChars = (currentOppState && Array.isArray(currentOppState.characters))
+                ? currentOppState.characters.filter(c => c.is_tapped)
+                : [];
+            restedOppChars.forEach((oppChar, idx) => {
+                actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACK', '${cardId}', { target_id: '${oppChar.id}' })">Attack Rested Char #${idx + 1} (P:${oppChar.power})</button>`;
+            });
+
+            if (location === 'character') {
+                actionBtns.innerHTML += `<button onclick="handleCardAction('TRASH_CARD', '${cardId}')">Trash</button>`;
+            }
+        }
         else if (location === 'cost') {
-            actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACH_DON', '${cardId}')">Attach DON!!</button>`;
+            if (currentMainState && currentMainState.leader && currentMainState.leader.id) {
+                actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACH_DON', '${currentMainState.leader.id}', { amount: 1 })">Attach DON!! to Leader</button>`;
+            }
+            const myChars = (currentMainState && Array.isArray(currentMainState.characters))
+                ? currentMainState.characters
+                : [];
+            myChars.forEach((ch, idx) => {
+                actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACH_DON', '${ch.id}', { amount: 1 })">Attach DON!! to Char #${idx + 1} (P:${ch.power})</button>`;
+            });
         }
         else if (location === 'stage') {
             actionBtns.innerHTML += `<button onclick="handleCardAction('TOGGLE_REST', '${cardId}')">Rest / Set Active</button>`;
@@ -584,7 +681,8 @@ function renderDon(donArray, playerId, donImg) {
     const deckZ = donArray[2];
 
     for (let i = 0; i < usableX; i++) {
-        const card = createCardNode(donImg, false, null, false, null, 'cost', 'don');
+        const isActionable = (playerId === 'main');
+        const card = createCardNode(donImg, false, null, isActionable, null, 'cost', 'don');
         const imgContainer = card.querySelector('.card-img-container');
         if (imgContainer) imgContainer.style.transform = 'rotate(0deg)';
         card.style.margin = '0'; 
@@ -739,6 +837,9 @@ function setHand(handData, playerId, isOpponent, cardBackImg) {
 }
 
 function buildBoard(mainData, oppData) {
+    currentMainState = mainData;
+    currentOppState = oppData;
+
     const mainNameEl = document.getElementById('main-name');
     const oppNameEl = document.getElementById('opp-name');
 

@@ -15,7 +15,7 @@ CREATE TABLE rarity(
 CREATE TABLE category(
     id SMALLINT,
     name VARCHAR(20),
-    CONSTRAINT PK_categroy PRIMARY KEY (id)   
+    CONSTRAINT PK_category PRIMARY KEY (id)
 );
 
 CREATE TABLE attributes(

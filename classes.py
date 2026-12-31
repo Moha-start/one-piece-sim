@@ -121,10 +121,15 @@ class Player:
         self.name = name
         self.deck, self.leader = convert_card(deck)
 
-        # Safely get base_cost just in case a deck was loaded without a leader
-        self.life = self.leader.base_cost if self.leader else 0
+        # Draw starting hand (5 cards)
         initial_draw = min(5, len(self.deck))
         self.hand = {card.id: card for card in (self.deck.get() for _ in range(initial_draw))}
+
+        # Draw life cards from deck into a Pile matching leader's base_cost (life value)
+        self.life = Pile()
+        life_count = self.leader.base_cost if self.leader else 0
+        for _ in range(min(life_count, len(self.deck))):
+            self.life.add(self.deck.get())
 
         # Board Zones
         self.character_area = {}  # Max 5 CharacterCards
@@ -145,6 +150,22 @@ class Player:
                 return None
         return None
 
+    def _move_to_trash(self, card: Card):
+        if card.attached_don > 0:
+            self.don_deck[1] += card.attached_don
+            card.attached_don = 0
+        card.is_tapped = False
+        card.reset_end_of_turn()
+        self.trash.append(card)
+
+    def take_life_damage(self):
+        """Takes the top card from the life pile into hand. Returns the card, or None if life is empty."""
+        if self.life.is_empty():
+            return None
+        card = self.life.get()
+        self.hand[card.id] = card
+        return card
+
     def play_character(self, cardId):
         if len(self.character_area) >= 5:
             print("[PYTHON] Character area is full, try later")
@@ -155,6 +176,10 @@ class Player:
             return False
 
         card: Card = self.hand[card_uuid]
+        if (card.category or "").lower() != "character":
+            print(f"[PYTHON] Card {card.name} is a {card.category}, not a Character")
+            return False
+
         cost = card.current_cost if card.current_cost is not None else 0
         if cost <= self.don_deck[0]:
             card = self.hand.pop(card_uuid)
@@ -174,6 +199,10 @@ class Player:
             return False
 
         card: Card = self.hand[card_uuid]
+        if (card.category or "").lower() != "stage":
+            print(f"[PYTHON] Card {card.name} is a {card.category}, not a Stage")
+            return False
+
         cost = card.current_cost if card.current_cost is not None else 0
         if cost > self.don_deck[0]:
             print("Not enough DON!")
@@ -181,8 +210,7 @@ class Player:
 
         card = self.hand.pop(card_uuid)
         if self.stage_area is not None:
-            self.stage_area.is_tapped = False
-            self.trash.append(self.stage_area)
+            self._move_to_trash(self.stage_area)
         self.stage_area = card
         self.don_deck[0] -= cost
         self.don_deck[1] += cost
@@ -196,14 +224,17 @@ class Player:
             return False
 
         card: Card = self.hand[card_uuid]
+        if (card.category or "").lower() != "event":
+            print(f"[PYTHON] Card {card.name} is a {card.category}, not an Event")
+            return False
+
         cost = card.current_cost if card.current_cost is not None else 0
         if cost > self.don_deck[0]:
             print("Not enough DON!")
             return False
 
         card = self.hand.pop(card_uuid)
-        card.is_tapped = False
-        self.trash.append(card)
+        self._move_to_trash(card)
         self.don_deck[0] -= cost
         self.don_deck[1] += cost
         print(f"Player {self.name} used event {card_uuid}")
@@ -216,21 +247,18 @@ class Player:
 
         if card_uuid in self.hand:
             card = self.hand.pop(card_uuid)
-            card.is_tapped = False
-            self.trash.append(card)
+            self._move_to_trash(card)
             return True
 
         if card_uuid in self.character_area:
             card = self.character_area.pop(card_uuid)
-            card.is_tapped = False
-            self.trash.append(card)
+            self._move_to_trash(card)
             return True
 
         if self.stage_area is not None and self.stage_area.id == card_uuid:
             card = self.stage_area
             self.stage_area = None
-            card.is_tapped = False
-            self.trash.append(card)
+            self._move_to_trash(card)
             return True
 
         return False
@@ -255,18 +283,70 @@ class Player:
 
         return False
 
-    def start_new_turn(self, turn_number):
-        # Untap leader, characters, and stage
-        if self.leader is not None:
-            self.leader.is_tapped = False
-        for card in self.character_area.values():
-            card.is_tapped = False
-        if self.stage_area is not None:
-            self.stage_area.is_tapped = False
+    def attach_don(self, card_id, amount=1):
+        card_uuid = self._parse_card_id(card_id)
+        if card_uuid is None:
+            return False
 
-        # Reset tapped DON into usable DON
+        try:
+            amount = int(amount)
+        except (TypeError, ValueError):
+            return False
+
+        if amount < 1 or self.don_deck[0] < amount:
+            return False
+
+        target = None
+        if self.leader is not None and self.leader.id == card_uuid:
+            target = self.leader
+        elif card_uuid in self.character_area:
+            target = self.character_area[card_uuid]
+
+        if target is None:
+            return False
+
+        self.don_deck[0] -= amount
+        target.attached_don += amount
+        target.current_power += amount * 1000
+        return True
+
+    def use_stage_effect(self, card_id):
+        card_uuid = self._parse_card_id(card_id)
+        if card_uuid is None:
+            return False
+        if self.stage_area is None or self.stage_area.id != card_uuid:
+            return False
+        if self.stage_area.is_tapped:
+            return False
+
+        self.stage_area.is_tapped = True
+        return True
+
+    def start_new_turn(self, turn_number):
+        returned_don = 0
+
+        # Untap, return attached DON, and reset end-of-turn stats on leader, characters, and stage
+        if self.leader is not None:
+            returned_don += self.leader.attached_don
+            self.leader.attached_don = 0
+            self.leader.is_tapped = False
+            self.leader.reset_end_of_turn()
+
+        for card in self.character_area.values():
+            returned_don += card.attached_don
+            card.attached_don = 0
+            card.is_tapped = False
+            card.reset_end_of_turn()
+
+        if self.stage_area is not None:
+            returned_don += self.stage_area.attached_don
+            self.stage_area.attached_don = 0
+            self.stage_area.is_tapped = False
+            self.stage_area.reset_end_of_turn()
+
+        # Reset tapped DON and returned attached DON into usable DON
         usable, tapped, remaining = self.don_deck
-        usable += tapped
+        usable += tapped + returned_don
         tapped = 0
 
         # Add +1 DON on turn 1, +2 DON on subsequent turns, capped at 10 total
@@ -292,7 +372,7 @@ class Player:
         """Returns a snapshot of the player's board and zones."""
         leader_name = self.leader.name if self.leader else "No Leader"
         return (
-            f"Player: {self.name} | Leader: {leader_name} (Life: {self.life})\n"
+            f"Player: {self.name} | Leader: {leader_name} (Life: {len(self.life)})\n"
             f"Hand: {len(self.hand)} | Deck: {len(self.deck)} | Trash: {len(self.trash)}\n"
             f"DON!!: {self.don_deck[0]} Usable / {self.don_deck[1]} Tapped / {self.don_deck[2]} in Deck\n"
             f"Characters on Board: {len(self.character_area)}/5"
@@ -343,20 +423,101 @@ class Game:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def execute_attack(self, attacker_id, target_id):
-        # 1. Game Logic: Calculate power, apply counters, update life, etc.
-        await self.broadcast_event("ATTACK_RESOLVED", {
-            "attacker": attacker_id,
-            "target": target_id,
-            "damage_dealt": 1,
-            "target_destroyed": True
-        })
+    def resolve_attack(self, attacker_id, target_id=None):
+        """Resolves an attack by the active player's leader or character against the opponent."""
+        if len(self.players) < 2:
+            return False, "Match has not started yet."
 
-    async def attach_don(self, card_id, amount):
+        attacker_player = self.players[self.active_player_index]
+        defender_player = self.players[(self.active_player_index + 1) % 2]
+
+        attacker_uuid = attacker_player._parse_card_id(attacker_id)
+        if attacker_uuid is None:
+            return False, "Invalid attacker card ID."
+
+        attacker_card = None
+        if attacker_player.leader is not None and attacker_player.leader.id == attacker_uuid:
+            attacker_card = attacker_player.leader
+        elif attacker_uuid in attacker_player.character_area:
+            attacker_card = attacker_player.character_area[attacker_uuid]
+
+        if attacker_card is None:
+            return False, "Attacker not found on your board."
+        if attacker_card.is_tapped:
+            return False, "Attacker is already rested."
+
+        # Determine target (default to opponent's leader if omitted)
+        target_is_leader = False
+        target_card = None
+        if target_id is None:
+            if defender_player.leader is None:
+                return False, "Opponent has no leader to attack."
+            target_card = defender_player.leader
+            target_is_leader = True
+        else:
+            target_uuid = defender_player._parse_card_id(target_id)
+            if target_uuid is None:
+                return False, "Invalid target card ID."
+            if defender_player.leader is not None and defender_player.leader.id == target_uuid:
+                target_card = defender_player.leader
+                target_is_leader = True
+            elif target_uuid in defender_player.character_area:
+                candidate = defender_player.character_area[target_uuid]
+                if not candidate.is_tapped:
+                    return False, "Can only attack rested characters."
+                target_card = candidate
+            else:
+                return False, "Target not found on opponent's board."
+
+        # Rest attacker and resolve combat power comparison
+        attacker_card.is_tapped = True
+        damage_dealt = 0
+        target_destroyed = False
+        winner = None
+
+        if attacker_card.current_power >= target_card.current_power:
+            if target_is_leader:
+                damage_dealt = 1
+                if defender_player.life.is_empty():
+                    winner = attacker_player.name
+                else:
+                    defender_player.take_life_damage()
+            else:
+                defender_player.trash_card(target_card.id)
+                target_destroyed = True
+
+        return True, {
+            "attacker": str(attacker_card.id),
+            "attacker_name": attacker_card.name,
+            "target": str(target_card.id),
+            "target_name": target_card.name,
+            "player_name": attacker_player.name,
+            "damage_dealt": damage_dealt,
+            "target_destroyed": target_destroyed,
+            "winner": winner,
+        }
+
+    async def execute_attack(self, attacker_id, target_id=None):
+        ok, result = self.resolve_attack(attacker_id, target_id)
+        if not ok:
+            return False, result
+        await self.broadcast_event("ATTACK_RESOLVED", result)
+        await self.broadcast_board_update("BOARD_UPDATE")
+        return True, result
+
+    async def attach_don(self, card_id, amount=1):
+        if len(self.players) < 2:
+            return False, "Match has not started yet."
+        active_player = self.players[self.active_player_index]
+        if not active_player.attach_don(card_id, amount=amount):
+            return False, "Cannot attach DON!! (not enough usable DON!! or invalid target)."
         await self.broadcast_event("DON_ATTACHED", {
-            "card_id": card_id,
-            "amount": amount
+            "card_id": str(card_id),
+            "amount": int(amount),
+            "player_name": active_player.name,
         })
+        await self.broadcast_board_update("BOARD_UPDATE")
+        return True, None
 
     @staticmethod
     def serialize_card(card: Card, location: str):
@@ -414,7 +575,7 @@ class Game:
             "stageImg": stage_data,
             "trashCount": len(player.trash),
             "trashTopImg": player.trash[-1].img if player.trash else None,
-            "lifeCount": player.life,
+            "lifeCount": len(player.life),
             "donCards": list(player.don_deck),
             "leader": leader_data,
             "characters": characters,

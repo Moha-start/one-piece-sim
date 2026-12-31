@@ -34,7 +34,7 @@ app.use('/images', express.static(imagesPath));
 // 3. NEW API: SEND SERVER ID TO FRONTEND
 // =========================================================
 app.get('/api/version', (req, res) => {
-    res.json({ version: SERVER_RUN_ID });
+    res.json({ version: SERVER_RUN_ID, wsUrl: process.env.WS_URL || null });
 });
 
 // API Route: Send the list of available decks

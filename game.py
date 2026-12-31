@@ -16,21 +16,24 @@ async def send_action_error(websocket, message):
     }))
 
 
-def _get_play_failure_reason(player: Player, card_id, check_char_limit: bool = False) -> str:
+def _get_play_failure_reason(player: Player, card_id, expected_category: str = None, check_char_limit: bool = False) -> str:
     if check_char_limit and len(player.character_area) >= 5:
         return "Character area is full (max 5)."
     card_uuid = player._parse_card_id(card_id)
     if card_uuid is None or card_uuid not in player.hand:
         return "Card not found in hand."
     card = player.hand[card_uuid]
+    if expected_category and (card.category or "").lower() != expected_category.lower():
+        return f"Card '{card.name}' is a {card.category}, not a {expected_category}."
     cost = card.current_cost if card.current_cost is not None else 0
     if cost > player.don_deck[0]:
         return f"Not enough DON! (Need {cost}, have {player.don_deck[0]})."
     return "Action could not be completed."
 
 
-async def handler(websocket):
+async def handler(websocket, game_factory=Game, on_match_ready=None, lobby_registry=None):
     print("\n[PYTHON] --- NEW CONNECTION DETECTED! ---")
+    registry = lobbies if lobby_registry is None else lobby_registry
     current_match: Game = None
 
     try:
@@ -49,10 +52,10 @@ async def handler(websocket):
 
             # Identify the specific lobby code provided by JS
             code = action.get("code", "DEFAULT")
-            if code not in lobbies:
-                lobbies[code] = Game()
+            if code not in registry:
+                registry[code] = game_factory()
 
-            current_match = lobbies[code]
+            current_match = registry[code]
             current_match.connected_clients.add(websocket)
 
             msg_type = action.get("type")
@@ -67,21 +70,52 @@ async def handler(websocket):
                 player_name = action.get("name", "Unknown")
                 current_match.client_players[websocket] = player_name
 
+                if any(p.name == player_name for p in current_match.players):
+                    await send_action_error(websocket, "Player is already ready in this lobby.")
+                    continue
+
                 if len(current_match.players) >= 2:
                     await send_action_error(websocket, "Lobby already has two players.")
                     continue
 
-                deck_code = action["deck"][:5]
+                deck_code = (action.get("deck") or "")[:5]
                 print(f"[PYTHON] Player {player_name} is ready with deck {deck_code} in lobby {code}!")
 
-                current_match.players.append(Player(player_name, gpd.main(deck_code)))
-                if len(current_match.players) == 2:
-                    first_player = current_match.players[current_match.active_player_index]
-                    first_player.start_new_turn(current_match.turn_number)
+                try:
+                    deck_cards = gpd.main(deck_code)
+                except Exception as e:
+                    await send_action_error(websocket, f"Failed to load deck '{deck_code}': {e}")
+                    continue
+
+                current_match.players.append(Player(player_name, deck_cards))
+
+                if len(current_match.players) == 1:
+                    await websocket.send(json.dumps({
+                        "type": "WAITING",
+                        "data": {"message": "Waiting for Player 2 to join..."}
+                    }))
+                elif len(current_match.players) == 2:
+                    if on_match_ready is not None:
+                        on_match_ready(current_match)
+                    else:
+                        first_player = current_match.players[current_match.active_player_index]
+                        first_player.start_new_turn(current_match.turn_number)
                     await current_match.broadcast_board_update("GAME_START")
 
             elif msg_type == "DECLARE_ATTACK":
-                await current_match.execute_attack(action["attacker"], action["target"])
+                if len(current_match.players) < 2:
+                    await send_action_error(websocket, "Match has not started yet.")
+                    continue
+
+                active_player = current_match.players[current_match.active_player_index]
+                requester = action.get("player_name") or current_match.client_players.get(websocket)
+                if requester != active_player.name:
+                    await send_action_error(websocket, "It is not your turn.")
+                    continue
+
+                ok, result = await current_match.execute_attack(action.get("attacker"), action.get("target"))
+                if not ok:
+                    await send_action_error(websocket, result)
 
             elif msg_type == "CARD_ACTION":
                 if len(current_match.players) < 2:
@@ -123,7 +157,9 @@ async def handler(websocket):
                     else:
                         await send_action_error(
                             websocket,
-                            _get_play_failure_reason(active_player, card_id, check_char_limit=True)
+                            _get_play_failure_reason(
+                                active_player, card_id, expected_category="Character", check_char_limit=True
+                            )
                         )
 
                 elif action_type == "PLAY_STAGE":
@@ -140,7 +176,7 @@ async def handler(websocket):
                     else:
                         await send_action_error(
                             websocket,
-                            _get_play_failure_reason(active_player, card_id)
+                            _get_play_failure_reason(active_player, card_id, expected_category="Stage")
                         )
 
                 elif action_type == "USE_EVENT":
@@ -157,7 +193,7 @@ async def handler(websocket):
                     else:
                         await send_action_error(
                             websocket,
-                            _get_play_failure_reason(active_player, card_id)
+                            _get_play_failure_reason(active_player, card_id, expected_category="Event")
                         )
 
                 elif action_type == "TRASH_CARD":
@@ -180,6 +216,33 @@ async def handler(websocket):
                         await current_match.broadcast_board_update("BOARD_UPDATE")
                     else:
                         await send_action_error(websocket, "Card not found on board to rest/untap.")
+
+                elif action_type == "ATTACK":
+                    print(f"Player {active_player.name} wants to ATTACK with {card_id}")
+                    ok, result = await current_match.execute_attack(card_id, action.get("target_id"))
+                    if not ok:
+                        await send_action_error(websocket, result)
+
+                elif action_type == "ATTACH_DON":
+                    amount = action.get("amount", 1)
+                    print(f"Player {active_player.name} wants to ATTACH_DON ({amount}) to {card_id}")
+                    ok, err = await current_match.attach_don(card_id, amount=amount)
+                    if not ok:
+                        await send_action_error(websocket, err)
+
+                elif action_type == "USE_STAGE_EFFECT":
+                    print(f"Player {active_player.name} wants to USE_STAGE_EFFECT on {card_id}")
+                    if active_player.use_stage_effect(card_id):
+                        stage = active_player.stage_area
+                        await current_match.broadcast_event("STAGE_EFFECT_USED", {
+                            "card_id": str(stage.id),
+                            "player_name": active_player.name,
+                            "stage_name": stage.name,
+                            "effect": stage.effect,
+                        })
+                        await current_match.broadcast_board_update("BOARD_UPDATE")
+                    else:
+                        await send_action_error(websocket, "Stage not found or is already rested.")
 
                 else:
                     await send_action_error(websocket, f"Unsupported card action: {action_type}")
