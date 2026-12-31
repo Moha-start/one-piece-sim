@@ -1,0 +1,5 @@
+honcho
+websockets
+python-dotenv
+psycopg2-binary
+questionary

@@ -3,194 +3,240 @@ import json
 import asyncio
 import websockets
 import get_premad_deck as gpd
-from random import randint
 
 # Global lobby registry
 lobbies = {}
 
-class Game:
-    def __init__(self,):
-        self.players = []
-        self.active_player_index = randint(0,1)
-        self.turn_number = 1
-        self.current_phase = "RefreshPhase"
-        self.connected_clients = set() # Store WebSocket connections
-        self.temps=[]
 
-    async def broadcast_event(self, event_type, payload):
-        """Sends an event to all connected frontend clients."""
-        if not self.connected_clients:
-            return
-            
-        message = json.dumps({
-            "type": event_type,
-            "data": payload
-        })
-        
-        # Send the JSON string to all connected websockets
-        await asyncio.gather(*[client.send(message) for client in self.connected_clients])
+async def send_action_error(websocket, message):
+    """Emits a structured ACTION_ERROR event to the requesting client."""
+    await websocket.send(json.dumps({
+        "type": "ACTION_ERROR",
+        "data": {"message": message}
+    }))
 
-    async def execute_attack(self, attacker_id, target_id):
-        # 1. Game Logic: Calculate power, apply counters, update life, etc.
-        await self.broadcast_event("ATTACK_RESOLVED", {
-            "attacker": attacker_id,
-            "target": target_id,
-            "damage_dealt": 1,
-            "target_destroyed": True
-        })
-        
-    async def attach_don(self, card_id, amount):
-        await self.broadcast_event("DON_ATTACHED", {
-            "card_id": card_id,
-            "amount": amount
-        })
-    
-    def start_game_board(self):
-        data=[{},{}]
-        
-        # --- PLAYER 1 SETUP ---
-        data[0]['name']=self.players[0].name
-        data[0]["cardBackImg"]= "normal.png"
-        data[0]["donImg"]= "DON.png"
-        data[0]['stageImg']=None
-        data[0]['lifeCount']=self.players[0].life
-        data[0]['donCards']=[0, 0, 10]
-        data[0]['leader']={'img':self.players[0].leader.img,'power':self.players[0].leader.current_power,'is_tapped':False, 'location': 'leader', 'type': 'leader'}
-        data[0]['characters']=[]
-        data[0]['hand']=[]
-        data[0]["is_active"] = (self.active_player_index == 0) 
-        
-        for card in self.players[0].hand.values():
-            card:Card
-            card_type = getattr(card, 'types', 'card') 
-            data[0]['hand'].append({"img": card.img,"cost": card.current_cost,"power": card.current_power,"nb_don": 0,"is_tapped": False, "location": "hand", "type": card_type, "id": str(getattr(card, 'id', ''))})
-            
-        # --- PLAYER 2 SETUP ---
-        data[1]['name']=self.players[1].name
-        data[1]["cardBackImg"]= "normal.png"
-        data[1]["donImg"]= "DON.png"
-        data[1]['stageImg']=None
-        data[1]['lifeCount']=self.players[1].life
-        data[1]['donCards']=[0, 0, 10]
-        data[1]['leader']={'img':self.players[1].leader.img,'power':self.players[1].leader.current_power,'is_tapped':False, 'location': 'leader', 'type': 'leader'}
-        data[1]['characters']=[]
-        data[1]['hand']=[]
-        data[1]["is_active"] = (self.active_player_index == 1) 
-        
-        for card in self.players[1].hand.values():
-            card:Card
-            card_type = getattr(card, 'category', 'card')
-            data[1]['hand'].append({"img": card.img,"cost": card.current_cost,"power": card.current_power,"nb_don": 0,"is_tapped": False,"id":str(getattr(card, 'id', '')), "location": "hand", "type": card_type})
-            
-        return data
-    
+
+def _get_play_failure_reason(player: Player, card_id, check_char_limit: bool = False) -> str:
+    if check_char_limit and len(player.character_area) >= 5:
+        return "Character area is full (max 5)."
+    card_uuid = player._parse_card_id(card_id)
+    if card_uuid is None or card_uuid not in player.hand:
+        return "Card not found in hand."
+    card = player.hand[card_uuid]
+    cost = card.current_cost if card.current_cost is not None else 0
+    if cost > player.don_deck[0]:
+        return f"Not enough DON! (Need {cost}, have {player.don_deck[0]})."
+    return "Action could not be completed."
+
+
 async def handler(websocket):
     print("\n[PYTHON] --- NEW CONNECTION DETECTED! ---")
-    current_match = None
-    
+    current_match: Game = None
+
     try:
         # 1. Immediately tell the connected client to choose a deck
         await websocket.send(json.dumps({
             "type": "CHOOSE_DECK"
         }))
-        
+
         # 2. Listen for incoming moves from the frontend JS
         async for message in websocket:
-            action = json.loads(message)
-            
+            try:
+                action = json.loads(message)
+            except json.JSONDecodeError:
+                await send_action_error(websocket, "Invalid JSON payload.")
+                continue
+
             # Identify the specific lobby code provided by JS
             code = action.get("code", "DEFAULT")
             if code not in lobbies:
                 lobbies[code] = Game()
-                
+
             current_match = lobbies[code]
             current_match.connected_clients.add(websocket)
-            
-            if action["type"] == "CONNECT_LOBBY":
+
+            msg_type = action.get("type")
+
+            if msg_type == "CONNECT_LOBBY":
+                if action.get("name"):
+                    current_match.client_players[websocket] = action["name"]
                 print(f"[PYTHON] Client joined lobby {code}.")
                 continue
-                
-            if action["type"] == "PLAYER_READY":
-                player_name = action.get('name', 'Unknown')
-                print(f"[PYTHON] Player {player_name} is ready with deck {action['deck'][:5]} in lobby {code}!")
-                
-                current_match.players.append(Player(player_name, gpd.main(action['deck'][:5])))
+
+            if msg_type == "PLAYER_READY":
+                player_name = action.get("name", "Unknown")
+                current_match.client_players[websocket] = player_name
+
+                if len(current_match.players) >= 2:
+                    await send_action_error(websocket, "Lobby already has two players.")
+                    continue
+
+                deck_code = action["deck"][:5]
+                print(f"[PYTHON] Player {player_name} is ready with deck {deck_code} in lobby {code}!")
+
+                current_match.players.append(Player(player_name, gpd.main(deck_code)))
                 if len(current_match.players) == 2:
-                    game_state = current_match.start_game_board()
-                    await current_match.broadcast_event("GAME_START", game_state)
-                
-            elif action["type"] == "DECLARE_ATTACK":
+                    first_player = current_match.players[current_match.active_player_index]
+                    first_player.start_new_turn(current_match.turn_number)
+                    await current_match.broadcast_board_update("GAME_START")
+
+            elif msg_type == "DECLARE_ATTACK":
                 await current_match.execute_attack(action["attacker"], action["target"])
-            
-            elif action["type"]== "CARD_ACTION":
-                if action["action"] =="PLAY_CARD":
-                    print(f"Player {action.get('player_name')} played card {action['card_id']}")
-                    current_match.players[current_match.active_player_index].play_character(action['card_id'])
-                    
-                    await current_match.broadcast_event("PLAY_CARD_RESPANSE", {
-                        "card_id": action['card_id'],
-                        "player_name": action.get('player_name')
-                    })
-                elif action['action']== "PLAY_CHARACTER":
-                    print(f"Player {action.get('player_name')} played card {action['card_id']}")
-                    current_match.players[current_match.active_player_index].play_character(action['card_id'])
-                    
-                    await current_match.broadcast_event("PLAY_CARD_RESPANSE", {
-                        "card_id": action['card_id'],
-                        "player_name": action.get('player_name')
-                    })
-                elif action['action']=="USE_EVENT":
-                    print(f"Player {action.get('player_name')} played card {action['card_id']}")
-                    current_match.players[current_match.active_player_index].play_character(action['card_id'])
-                    
-                    await current_match.broadcast_event("PLAY_CARD_RESPANSE", {
-                        "card_id": action['card_id'],
-                        "player_name": action.get('player_name')
-                    })
-                elif action['action']=="PLAY_STAGE":
-                    print(f"Player {action.get('player_name')} played card {action['card_id']}")
-                    cardID=action['card_id']
-                    current_match.players[current_match.active_player_index]
-                    
-                    await current_match.broadcast_event("PLAY_CARD_RESPANSE", {
-                        "card_id": action['card_id'],
-                        "player_name": action.get('player_name')
-                    })
-            elif action['type']== "END_ROUND":
+
+            elif msg_type == "CARD_ACTION":
+                if len(current_match.players) < 2:
+                    await send_action_error(websocket, "Match has not started yet.")
+                    continue
+
+                active_player = current_match.players[current_match.active_player_index]
+                if action.get("player_name") != active_player.name:
+                    await send_action_error(websocket, "It is not your turn.")
+                    continue
+
+                action_type = action.get("action")
+                card_id = action.get("card_id")
+
+                # Resolve generic PLAY_CARD by inspecting card category in hand
+                if action_type == "PLAY_CARD":
+                    card_uuid = active_player._parse_card_id(card_id)
+                    hand_card = active_player.hand.get(card_uuid) if card_uuid else None
+                    cat = (hand_card.category or "").lower() if hand_card else ""
+                    if "stage" in cat:
+                        action_type = "PLAY_STAGE"
+                    elif "event" in cat:
+                        action_type = "USE_EVENT"
+                    else:
+                        action_type = "PLAY_CHARACTER"
+
+                if action_type == "PLAY_CHARACTER":
+                    print(f"Player {active_player.name} wants to PLAY_CHARACTER on {card_id}")
+                    if active_player.play_character(card_id):
+                        card_uuid = active_player._parse_card_id(card_id)
+                        played_card = active_player.character_area.get(card_uuid)
+                        await current_match.broadcast_event("PLAY_CARD_RESPONSE", {
+                            "card_id": str(card_uuid),
+                            "player_name": active_player.name,
+                            "zone": "character",
+                            "card": current_match.serialize_card(played_card, "character") if played_card else None,
+                        })
+                        await current_match.broadcast_board_update("BOARD_UPDATE")
+                    else:
+                        await send_action_error(
+                            websocket,
+                            _get_play_failure_reason(active_player, card_id, check_char_limit=True)
+                        )
+
+                elif action_type == "PLAY_STAGE":
+                    print(f"Player {active_player.name} wants to PLAY_STAGE on {card_id}")
+                    if active_player.play_stage(card_id):
+                        played_card = active_player.stage_area
+                        await current_match.broadcast_event("PLAY_CARD_RESPONSE", {
+                            "card_id": str(played_card.id) if played_card else str(card_id),
+                            "player_name": active_player.name,
+                            "zone": "stage",
+                            "card": current_match.serialize_card(played_card, "stage") if played_card else None,
+                        })
+                        await current_match.broadcast_board_update("BOARD_UPDATE")
+                    else:
+                        await send_action_error(
+                            websocket,
+                            _get_play_failure_reason(active_player, card_id)
+                        )
+
+                elif action_type == "USE_EVENT":
+                    print(f"Player {active_player.name} wants to USE_EVENT on {card_id}")
+                    if active_player.use_event(card_id):
+                        used_card = active_player.trash[-1] if active_player.trash else None
+                        await current_match.broadcast_event("PLAY_CARD_RESPONSE", {
+                            "card_id": str(used_card.id) if used_card else str(card_id),
+                            "player_name": active_player.name,
+                            "zone": "trash",
+                            "card": current_match.serialize_card(used_card, "trash") if used_card else None,
+                        })
+                        await current_match.broadcast_board_update("BOARD_UPDATE")
+                    else:
+                        await send_action_error(
+                            websocket,
+                            _get_play_failure_reason(active_player, card_id)
+                        )
+
+                elif action_type == "TRASH_CARD":
+                    print(f"Player {active_player.name} wants to TRASH_CARD on {card_id}")
+                    if active_player.trash_card(card_id):
+                        trashed_card = active_player.trash[-1] if active_player.trash else None
+                        await current_match.broadcast_event("PLAY_CARD_RESPONSE", {
+                            "card_id": str(trashed_card.id) if trashed_card else str(card_id),
+                            "player_name": active_player.name,
+                            "zone": "trash",
+                            "card": current_match.serialize_card(trashed_card, "trash") if trashed_card else None,
+                        })
+                        await current_match.broadcast_board_update("BOARD_UPDATE")
+                    else:
+                        await send_action_error(websocket, "Card not found or cannot be trashed.")
+
+                elif action_type == "TOGGLE_REST":
+                    print(f"Player {active_player.name} wants to TOGGLE_REST on {card_id}")
+                    if active_player.toggle_rest(card_id):
+                        await current_match.broadcast_board_update("BOARD_UPDATE")
+                    else:
+                        await send_action_error(websocket, "Card not found on board to rest/untap.")
+
+                else:
+                    await send_action_error(websocket, f"Unsupported card action: {action_type}")
+
+            elif msg_type == "END_ROUND":
                 print(f"\n=======================================================")
                 print(f"[PYTHON] 🟠 RECEIVED END_ROUND REQUEST: {action}")
                 print(f"=======================================================\n")
+
+                if len(current_match.players) < 2:
+                    await send_action_error(websocket, "Match has not started yet.")
+                    continue
+
+                active_player = current_match.players[current_match.active_player_index]
+                if action.get("player_name") != active_player.name:
+                    await send_action_error(websocket, "It is not your turn.")
+                    continue
+
                 try:
-                    # Switch the turn mathematically
-                    current_match.active_player_index = (current_match.active_player_index + 1) % 2
+                    # Advance turn and switch active player
                     current_match.turn_number += 1
-                    
-                    # Figure out the exact name of the player whose turn it is now
-                    new_active_player = current_match.players[current_match.active_player_index].name
-                    print(f"[PYTHON] ✅ Turn switched. It is now {new_active_player}'s turn.")
-                    
-                    # Send the explicit name to the frontend
+                    current_match.active_player_index = (current_match.active_player_index + 1) % 2
+                    new_active_player = current_match.players[current_match.active_player_index]
+
+                    # Refresh phase, DON increment, and draw
+                    new_active_player.start_new_turn(current_match.turn_number)
+
+                    print(f"[PYTHON] ✅ Turn {current_match.turn_number} started. It is now {new_active_player.name}'s turn.")
+
+                    # Broadcast turn transition and personalized board state
                     await current_match.broadcast_event("END_ROUND_END", {
                         "STATUS": "OK",
-                        "active_player": new_active_player
+                        "active_player": new_active_player.name,
+                        "turn_number": current_match.turn_number,
                     })
-                    print(f"[PYTHON] ✅ Broadcasted END_ROUND_END to clients.")
+                    await current_match.broadcast_board_update("BOARD_UPDATE")
+                    print(f"[PYTHON] ✅ Broadcasted END_ROUND_END and personalized BOARD_UPDATE to clients.")
                 except Exception as e:
                     print(f"[PYTHON] ❌ ERROR IN END_ROUND: {e}")
-                    
+                    await send_action_error(websocket, f"Error ending round: {e}")
+
     except Exception as e:
         print(f"\n[PYTHON ERROR] Something went wrong in the handler: {e}\n")
-        
+
     finally:
-        if current_match and websocket in current_match.connected_clients:
-            current_match.connected_clients.remove(websocket)
+        if current_match:
+            current_match.connected_clients.discard(websocket)
+            current_match.client_players.pop(websocket, None)
         print("[PYTHON] Client disconnected.")
+
 
 async def main():
     print("Starting Python Game Server on ws://0.0.0.0:8765")
     async with websockets.serve(handler, "0.0.0.0", 8765):
         await asyncio.Future()  # Run forever
 
+
 if __name__ == "__main__":
-    match = Game() 
+    match = Game()
     asyncio.run(main())

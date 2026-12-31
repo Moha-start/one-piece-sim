@@ -109,7 +109,6 @@ window.addEventListener('DOMContentLoaded', () => {
     endRoundBtn.innerText = "End Round";
     endRoundBtn.style.cssText = "position:fixed; bottom:70px; right:20px; z-index:99999; background:#f0932b; color:white; border:2px solid #fff; padding:10px 15px; border-radius:8px; cursor:pointer; font-weight:bold; box-shadow: 0 4px 6px rgba(0,0,0,0.3); display:none;";
     
-    // THE FIX: Removed the buggy IF statement and added robust logging
     endRoundBtn.onclick = () => {
         console.log("⚠️ [FRONTEND] END ROUND BUTTON WAS CLICKED!");
         let playerData = localPlayerName ? { name: localPlayerName } : null;
@@ -117,6 +116,7 @@ window.addEventListener('DOMContentLoaded', () => {
         try {
             socket.send(JSON.stringify({
                 type: "END_ROUND",
+                player_name: localPlayerName,
                 data: playerData
             }));
             console.log("✅ [FRONTEND] End Round payload successfully sent to server:", playerData);
@@ -132,7 +132,7 @@ window.WebSocket = function(url, protocols) {
     const ws = new originalWebSocket(url, protocols);
     
     ws.addEventListener('open', function() {
-        ws.send(JSON.stringify({ type: "CONNECT_LOBBY", code: simCode }));
+        ws.send(JSON.stringify({ type: "CONNECT_LOBBY", code: simCode, name: simName }));
     });
 
     const originalSend = ws.send;
@@ -245,10 +245,53 @@ socket.onerror = function(error) {
     }
 };
 
+let actionErrorTimer = null;
+
+function showStatusAlert(message) {
+    const text = message || "Action could not be completed.";
+    console.warn("[ACTION_ERROR]", text);
+
+    let banner = document.getElementById('action-error-banner');
+    if (!banner && document.body) {
+        banner = document.createElement('div');
+        banner.id = 'action-error-banner';
+        banner.setAttribute('role', 'status');
+        banner.style.cssText = "position:fixed; top:16px; left:50%; transform:translateX(-50%); z-index:100000; background:#b32d2e; color:#fff; padding:10px 20px; border-radius:8px; border:1px solid #ff6b6b; font-weight:bold; font-size:14px; box-shadow:0 6px 20px rgba(0,0,0,0.6); pointer-events:none; transition:opacity 0.2s;";
+        document.body.appendChild(banner);
+    }
+
+    if (banner) {
+        banner.innerText = text;
+        banner.style.display = 'block';
+        banner.style.opacity = '1';
+        if (actionErrorTimer) clearTimeout(actionErrorTimer);
+        actionErrorTimer = setTimeout(() => {
+            banner.style.opacity = '0';
+            banner.style.display = 'none';
+        }, 3500);
+    }
+}
+
 socket.onmessage = function(event) {
     const msg = JSON.parse(event.data);
     
     switch(msg.type) {
+        case "ACTION_ERROR": {
+            const errMsg = (msg.data && msg.data.message)
+                ? msg.data.message
+                : (typeof msg.data === 'string' ? msg.data : "Action failed.");
+            showStatusAlert(errMsg);
+            break;
+        }
+
+        case "ERROR": {
+            const errMsg = (typeof msg.data === 'string')
+                ? msg.data
+                : (msg.data && msg.data.message ? msg.data.message : "An error occurred.");
+            showStatusAlert(errMsg);
+            break;
+        }
+
         case "WAITING":
             const statusMsg = document.getElementById('status-message');
             if (statusMsg) statusMsg.innerText = "Waiting for Player 2 to join...";
@@ -267,72 +310,84 @@ socket.onmessage = function(event) {
             loadDecks();
             break;
 
-        case "PLAY_CARD_RESPANSE":
+        case "PLAY_CARD_RESPONSE": {
             const payloadData = msg.data || msg;
-            
-            let playedCardId = payloadData.card_id;
-            let playerWhoPlayed = payloadData.player_name;
+            const playedCardId = payloadData.card_id;
+            const playerWhoPlayed = payloadData.player_name;
+            const zone = payloadData.zone || 'character';
+            const cardInfo = payloadData.card || payloadData;
 
-            if (!playedCardId) {
-                for (let key in payloadData) {
-                    if (key !== "type" && payloadData[key] === "OK") {
-                        playedCardId = key; break;
-                    }
+            if (!playedCardId) break;
+
+            const cardElement = document.querySelector(`.card-wrapper[data-id='${playedCardId}']`);
+            const targetBoard = (playerWhoPlayed === localPlayerName) ? '#main' : '#opponent';
+            const targetPlayerId = (playerWhoPlayed === localPlayerName) ? 'main' : 'opponent';
+            const isActionableForMe = (playerWhoPlayed === localPlayerName);
+
+            if (zone === 'trash') {
+                if (cardElement) {
+                    cardElement.remove();
                 }
+                const trashArea = document.querySelector(`${targetBoard} .trash`);
+                const currentCount = trashArea ? (Number(trashArea.dataset.count) || 0) + 1 : 1;
+                setTrash(currentCount, cardInfo ? cardInfo.img : null, targetPlayerId);
+                break;
             }
 
-            if (playedCardId) {
-                const cardElement = document.querySelector(`.card-wrapper[data-id='${playedCardId}']`);
-                const targetBoard = (playerWhoPlayed === localPlayerName) ? '#main' : '#opponent';
-                const characterArea = document.querySelector(`${targetBoard} .character`);
+            const zoneSelector = (zone === 'stage') ? `${targetBoard} .stage` : `${targetBoard} .character`;
+            const targetArea = document.querySelector(zoneSelector);
 
-                if (cardElement && characterArea) {
-                    // Move the card from the hand to the board
-                    characterArea.appendChild(cardElement);
-                    
-                    const imgNode = cardElement.querySelector('img');
-                    if (imgNode) {
-                        // FIX 1: Reveal Image from payload OR from the secret dataset we saved in setHand!
-                        let realImg = payloadData.img || (payloadData.card && payloadData.card.img) || cardElement.dataset.realImg;
-                        if (realImg) {
-                            imgNode.src = getImagePath(realImg);
-                            imgNode.onerror = () => handleImageError(imgNode, realImg);
-                        }
-
-                        // Re-fetch the updated rawSrc after revealing the face
-                        let rawSrc = imgNode.getAttribute('src').split('?')[0]; 
-                        if (rawSrc.startsWith(window.location.origin)) {
-                            rawSrc = rawSrc.replace(window.location.origin, '');
-                        }
-
-                        // FIX 2: Generate missing stats for opponent's cards from the secret dataset
-                        if (playerWhoPlayed !== localPlayerName) {
-                            let cCost = payloadData.cost !== undefined ? payloadData.cost : (payloadData.card && payloadData.card.cost !== undefined ? payloadData.card.cost : cardElement.dataset.cost);
-                            let cPow = payloadData.power !== undefined ? payloadData.power : (payloadData.card && payloadData.card.power !== undefined ? payloadData.card.power : cardElement.dataset.power);
-                            let cDon = payloadData.nb_don !== undefined ? payloadData.nb_don : (payloadData.card && payloadData.card.nb_don !== undefined ? payloadData.card.nb_don : cardElement.dataset.don);
-
-                            if (cCost !== undefined && cCost !== null && cCost !== "") {
-                                let statsDiv = cardElement.querySelector('.card-stats');
-                                if (!statsDiv) {
-                                    statsDiv = document.createElement('div');
-                                    statsDiv.className = 'card-stats';
-                                    cardElement.appendChild(statsDiv);
-                                }
-                                statsDiv.innerHTML = "C:" + cCost + " | P:" + (cPow || 0) + " | DONx" + (cDon || 0);
-                            }
-                        }
-
-                        const isActionableForMe = (playerWhoPlayed === localPlayerName);
-                        
-                        // FIX 3: Pull correct Type & Location from the secret dataset so the Modal works!
-                        let cardLoc = payloadData.location || (payloadData.card && payloadData.card.location) || cardElement.dataset.loc || 'character';
-                        let cardType = payloadData.type || (payloadData.card && payloadData.card.type) || cardElement.dataset.typ || 'character';
-                        
-                        cardElement.onclick = () => openModal(rawSrc, isActionableForMe, cardLoc, cardType, playedCardId);
-                    }
+            if (cardElement && targetArea) {
+                if (zone === 'stage') {
+                    const label = targetArea.querySelector('.slot-label');
+                    targetArea.innerHTML = '';
+                    if (label) targetArea.appendChild(label);
                 }
+
+                targetArea.appendChild(cardElement);
+
+                const imgContainer = cardElement.querySelector('.card-img-container');
+                if (imgContainer) {
+                    imgContainer.classList.toggle('tapped', Boolean(cardInfo && cardInfo.is_tapped));
+                }
+
+                const imgNode = cardElement.querySelector('img');
+                const realImg = cardInfo ? cardInfo.img : null;
+                if (imgNode && realImg) {
+                    imgNode.src = getImagePath(realImg);
+                    imgNode.onerror = () => handleImageError(imgNode, realImg);
+                }
+
+                let rawSrc = realImg || (imgNode ? imgNode.getAttribute('src').split('?')[0] : '');
+                if (rawSrc && rawSrc.startsWith(window.location.origin)) {
+                    rawSrc = rawSrc.replace(window.location.origin, '');
+                }
+
+                if (zone === 'character') {
+                    const cCost = cardInfo ? cardInfo.cost : undefined;
+                    const cPow = cardInfo ? cardInfo.power : undefined;
+                    const cDon = cardInfo ? cardInfo.nb_don : undefined;
+
+                    if (cCost !== undefined && cCost !== null && cCost !== "") {
+                        let statsDiv = cardElement.querySelector('.card-stats');
+                        if (!statsDiv) {
+                            statsDiv = document.createElement('div');
+                            statsDiv.className = 'card-stats';
+                            cardElement.appendChild(statsDiv);
+                        }
+                        statsDiv.innerHTML = "C:" + cCost + " | P:" + (cPow || 0) + " | DONx" + (cDon || 0);
+                    }
+                } else if (zone === 'stage') {
+                    const existingStats = cardElement.querySelector('.card-stats');
+                    if (existingStats) existingStats.remove();
+                }
+
+                const cardLoc = zone;
+                const cardType = (cardInfo && cardInfo.type) ? cardInfo.type : zone;
+                cardElement.onclick = () => openModal(rawSrc, isActionableForMe, cardLoc, cardType, playedCardId);
             }
             break;
+        }
 
         case "GAME_START":
 
@@ -453,6 +508,7 @@ function openModal(imgSrc, isActionable, location = null, type = null, cardId = 
         else if (location === 'character') {
             actionBtns.innerHTML += `<button onclick="handleCardAction('TOGGLE_REST', '${cardId}')">Rest / Set Active</button>`;
             actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACK', '${cardId}')">Attack</button>`;
+            actionBtns.innerHTML += `<button onclick="handleCardAction('TRASH_CARD', '${cardId}')">Trash</button>`;
         } 
         else if (location === 'leader') {
             actionBtns.innerHTML += `<button onclick="handleCardAction('TOGGLE_REST', '${cardId}')">Rest / Set Active</button>`;
@@ -462,7 +518,9 @@ function openModal(imgSrc, isActionable, location = null, type = null, cardId = 
             actionBtns.innerHTML += `<button onclick="handleCardAction('ATTACH_DON', '${cardId}')">Attach DON!!</button>`;
         }
         else if (location === 'stage') {
+            actionBtns.innerHTML += `<button onclick="handleCardAction('TOGGLE_REST', '${cardId}')">Rest / Set Active</button>`;
             actionBtns.innerHTML += `<button onclick="handleCardAction('USE_STAGE_EFFECT', '${cardId}')">Use Effect</button>`;
+            actionBtns.innerHTML += `<button onclick="handleCardAction('TRASH_CARD', '${cardId}')">Trash</button>`;
         }
         else {
             actionBtns.innerHTML += `<button>Default Action</button>`;
@@ -576,8 +634,8 @@ function setLeader(leaderData, playerId) {
 
     if (leaderData && leaderData.img && leaderData.img !== "") {
         const stats = "PWR: " + leaderData.power;
-        const isActionable = (playerId === 'main'); 
-        leaderArea.appendChild(createCardNode(leaderData.img, leaderData.is_tapped, stats, isActionable, leaderData.id, 'leader', 'leader'));
+        const isActionable = (playerId === 'main');
+        leaderArea.appendChild(createCardNode(leaderData.img, Boolean(leaderData.is_tapped), stats, isActionable, leaderData.id, 'leader', 'leader'));
     }
 }
 
@@ -589,11 +647,35 @@ function setStage(stageData, playerId) {
     if(label) stageArea.appendChild(label);
 
     let imagePath = typeof stageData === 'string' ? stageData : (stageData?.img || "");
-    let stageId = typeof stageData === 'object' ? stageData?.id : null;
+    let stageId = (typeof stageData === 'object' && stageData !== null) ? stageData.id : null;
+    let stageTapped = (typeof stageData === 'object' && stageData !== null) ? Boolean(stageData.is_tapped) : false;
 
     if (imagePath && imagePath !== "") {
         const isActionable = (playerId === 'main');
-        stageArea.appendChild(createCardNode(imagePath, false, null, isActionable, stageId, 'stage', 'stage'));
+        stageArea.appendChild(createCardNode(imagePath, stageTapped, null, isActionable, stageId, 'stage', 'stage'));
+    }
+}
+
+function setTrash(trashCount, trashTopImg, playerId) {
+    const trashArea = document.querySelector("#" + playerId + " .trash");
+    if (!trashArea) return;
+    const label = trashArea.querySelector('.slot-label');
+    trashArea.innerHTML = '';
+    if (label) trashArea.appendChild(label);
+
+    const safeCount = Number(trashCount) || 0;
+    trashArea.dataset.count = String(safeCount);
+
+    if (safeCount > 0) {
+        const stats = "Trash: " + safeCount;
+        if (trashTopImg) {
+            trashArea.appendChild(createCardNode(trashTopImg, false, stats, false, null, 'trash', 'trash'));
+        } else {
+            const countBadge = document.createElement('div');
+            countBadge.className = 'card-stats';
+            countBadge.innerText = stats;
+            trashArea.appendChild(countBadge);
+        }
     }
 }
 
@@ -613,7 +695,7 @@ function setCharacterArea(charactersData, playerId) {
         if(loc === 'character') {
             const stats = "C:" + char.cost + " | P:" + char.power + " | DONx" + char.nb_don;
             const isActionable = (playerId === 'main'); 
-            charArea.appendChild(createCardNode(char.img, char.is_tapped, stats, isActionable, char.id, loc, typ));
+            charArea.appendChild(createCardNode(char.img, Boolean(char.is_tapped), stats, isActionable, char.id, loc, typ));
         }
     });
 }
@@ -647,19 +729,11 @@ function setHand(handData, playerId, isOpponent, cardBackImg) {
         let typ = card.type || 'card';
         
         if (isOpponent) {
-            let node = createCardNode(cardBackImg, false, null, false, card.id, loc, typ);
-            // THE FIX: Secretly stash the real card data so we can reveal it later when played
-            if (card.img) node.dataset.realImg = card.img;
-            if (card.cost !== undefined) node.dataset.cost = card.cost;
-            if (card.power !== undefined) node.dataset.power = card.power;
-            if (card.nb_don !== undefined) node.dataset.don = card.nb_don;
-            if (card.type) node.dataset.typ = card.type;
-            if (card.location) node.dataset.loc = card.location;
-            
+            let node = createCardNode(cardBackImg, false, null, false, card.id, loc, 'card');
             handArea.appendChild(node);
         } else {
             const stats = "C:" + card.cost + " | P:" + card.power + " | DONx" + card.nb_don;
-            handArea.appendChild(createCardNode(card.img, card.is_tapped, stats, true, card.id, loc, typ));
+            handArea.appendChild(createCardNode(card.img, Boolean(card.is_tapped), stats, true, card.id, loc, typ));
         }
     });
 }
@@ -692,6 +766,7 @@ function buildBoard(mainData, oppData) {
 
     setLeader(mainData.leader, 'main');
     setStage(mainData.stageImg, 'main');
+    setTrash(mainData.trashCount, mainData.trashTopImg, 'main');
     setDeck('main', mainData.cardBackImg);
     renderDon(mainData.donCards, 'main', mainData.donImg);
     renderLife(mainData.lifeCount, 'main', mainData.cardBackImg);
@@ -700,6 +775,7 @@ function buildBoard(mainData, oppData) {
 
     setLeader(oppData.leader, 'opponent');
     setStage(oppData.stageImg, 'opponent');
+    setTrash(oppData.trashCount, oppData.trashTopImg, 'opponent');
     setDeck('opponent', oppData.cardBackImg);
     renderDon(oppData.donCards, 'opponent', oppData.donImg);
     renderLife(oppData.lifeCount, 'opponent', oppData.cardBackImg);
